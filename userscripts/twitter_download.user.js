@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         X/Twitter 媒体下载
-// @version      0.2.0
+// @version      0.3.1
 // @description  下载 X/Twitter 图片、视频、GIF，视频可转换为 GIF（10fps 流畅，最长 20 秒，自适应分辨率），GIF 转换进度以右下角圆环显示；图片右键菜单增加「复制图片」
 // @license      MIT
 // @match        https://twitter.com/*
@@ -813,136 +813,99 @@
     // ============================================================
     //  创建按钮
     // ============================================================
+    const TMD_ICON_DL = '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 16 17.7 10.3 16.29 8.88 13 12.18V2.59h-2v9.59L7.7 8.88 6.29 10.3 12 16zm9-1-.02 3.51c0 1.38-1.12 2.49-2.5 2.49H5.5C4.11 21 3 19.88 3 18.5V15h2v3.5c0 .28.22.5.5.5h12.98c.28 0 .5-.22.5-.5L19 15h2z"/></svg>';
+    const TMD_ICON_GIF = '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2.4" y="7.2" width="19.2" height="9.6" rx="2" fill="none" stroke="currentColor" stroke-width="1.5"/><text x="12" y="14.6" text-anchor="middle" font-size="6.4" font-weight="700" font-family="Helvetica,Arial,sans-serif" fill="currentColor">GIF</text></svg>';
+
+    // 在媒体右上角挂悬浮按钮,不动 X 自己的操作栏
     const createButtons = (cell) => {
         try {
-            // 新版 X 里媒体容器也可能是 role=group,必须挑带 data-engagement-action 的操作栏
-            const groups = Array.from(cell.querySelectorAll('div[role="group"], [role="group"]'));
-            const group = groups.find(g => g.querySelector('[data-engagement-action]'));
-            if (!group) return;
+            const el = getFilenameElements(getMainTweetUrl(cell), cell);
+            if (!el) return;
 
-            // 用操作栏最后一个按钮(新版是书签)的包裹层做模板
-            const shareBtn = group.lastElementChild;
-            if (!shareBtn) return;
+            const { images, videos, gifs } = getMediaElements(cell);
 
-            // ---- 主下载按钮（图片/视频下载，不用进度环） ----
-            const btnDown = shareBtn.cloneNode(true);
-            btnDown.classList.add('tmd-down', 'download');
-            btnDown.removeAttribute('data-engagement-action');
-            const btnEl = btnDown.querySelector('button');
-            if (btnEl) {
-                btnEl.removeAttribute('disabled');
-                btnEl.setAttribute('aria-label', '下载图片和视频');
-                btnEl.title = '下载图片和视频';
-            }
-            btnDown.querySelector('svg').innerHTML = `
-                <g class="download"><path d="M12 16 17.7 10.3 16.29 8.88 13 12.18 V2.59 h-2 v9.59 L7.7 8.88 6.29 10.3 Z M21 15l-.02 3.51c0 1.38-1.12 2.49-2.5 2.49H5.5C4.11 21 3 19.88 3 18.5V15h2v3.5c0 .28.22.5.5.5h12.98c.28 0 .5-.22.5-.5L19 15h2z" fill="currentColor"/></g>
-                <g class="loading"><circle cx="12" cy="12" r="10" fill="none" stroke="#1DA1F2" stroke-width="4" opacity="0.4"/><path d="M12,2 a10,10 0 0 1 10,10" fill="none" stroke="#1DA1F2" stroke-width="4" stroke-linecap="round"/></g>
-                <g class="failed"><circle cx="12" cy="12" r="11" fill="#f33" stroke="currentColor" stroke-width="2" opacity="0.8"/><path d="M14,5 a1,1 0 0 0 -4,0 l0.5,9.5 a1.5,1.5 0 0 0 3,0 z M12,17 a2,2 0 0 0 0,4 a2,2 0 0 0 0,-4" fill="#fff"/></g>
-                <g class="completed"><path d="M21 15l-.02 3.51c0 1.38-1.12 2.49-2.5 2.49H5.5C4.11 21 3 19.88 3 18.5V15h2v3.5c0 .28.22.5.5.5h12.98c.28 0 .5-.22.5-.5L19 15h2z M 7 10 l 3 4 q 1 1 2 0 l 8 -11 l -1.65 -1.2 l -7.35 10.1063 l -2.355 -3.14" fill="rgba(29, 161, 242, 1)"/></g>`;
-
-            btnDown.onclick = async () => {
-                if (btnDown.classList.contains('loading')) return;
-                setStatus(btnDown, 'loading');
-
-                const el = getFilenameElements(getMainTweetUrl(cell), cell);
-                if (!el) { alert('无法获取推文信息'); setStatus(btnDown, 'download'); return; }
-
-                const media = await collectMediaURLs(cell, el);
-                const all = [...media.imageURLs, ...media.gifURLs, ...media.videoURLs];
-                if (!all.length) { alert('这条推文里没有可下载的媒体'); setStatus(btnDown, 'download'); return; }
-
-                let ok = 0;
-                for (let i = 0; i < all.length; i++) {
-                    const blob = await downloadBlob(all[i]);
-                    if (!blob) continue;
-                    const info = getMediaInfo(all[i]);
-                    triggerSave(blob, generateFilename(el, info.typeLabel, i + 1, info.ext));
-                    ok++;
-                    if (all.length > 1) await new Promise(r => setTimeout(r, 400));
-                }
-
-                setStatus(btnDown, ok ? 'completed' : 'failed');
-                setTimeout(() => setStatus(btnDown, 'download'), ok ? 2000 : 3000);
+            const addBtn = (host, cls, title, html, onClick) => {
+                const btn = document.createElement('button');
+                btn.type = 'button';
+                btn.className = 'tmd-ov-btn ' + cls;
+                btn.title = title;
+                btn.setAttribute('aria-label', title);
+                btn.innerHTML = html;
+                btn.addEventListener('click', (e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    onClick(btn);
+                });
+                host.appendChild(btn);
             };
 
-            shareBtn.insertAdjacentElement('afterend', btnDown);
-
-            // ---- GIF 按钮（仅有视频/GIF 时显示，进度环只反映转换） ----
-            const { gifs, videos } = getMediaElements(cell);
-            if (!gifs.length && !videos.length) return;
-
-            const btnGif = btnDown.cloneNode(true);
-            btnGif.classList.remove('tmd-down');
-            btnGif.classList.add('tmd-gif', 'download');
-            const gifBtn = btnGif.querySelector('button');
-            if (gifBtn) { gifBtn.removeAttribute('disabled'); gifBtn.title = '转换为 GIF 下载（10fps，最长20秒）'; }
-            btnGif.querySelector('svg').innerHTML = `
-                <g class="download"><rect x="2" y="6.5" width="20" height="11" rx="2" fill="none" stroke="currentColor" stroke-width="1.6"/><text x="12" y="15" text-anchor="middle" font-size="7" font-weight="bold" font-family="Arial" fill="currentColor">GIF</text></g>
-                <g class="loading"><circle cx="12" cy="12" r="10" fill="none" stroke="#1DA1F2" stroke-width="4" opacity="0.4"/><path d="M12,2 a10,10 0 0 1 10,10" fill="none" stroke="#1DA1F2" stroke-width="4" stroke-linecap="round"/></g>
-                <g class="failed"><circle cx="12" cy="12" r="11" fill="#f33" stroke="currentColor" stroke-width="2" opacity="0.8"/><path d="M14,5 a1,1 0 0 0 -4,0 l0.5,9.5 a1.5,1.5 0 0 0 3,0 z M12,17 a2,2 0 0 0 0,4 a2,2 0 0 0 0,-4" fill="#fff"/></g>
-                <g class="completed"><path d="M21 15l-.02 3.51c0 1.38-1.12 2.49-2.5 2.49H5.5C4.11 21 3 19.88 3 18.5V15h2v3.5c0 .28.22.5.5.5h12.98c.28 0 .5-.22.5-.5L19 15h2z M 7 10 l 3 4 q 1 1 2 0 l 8 -11 l -1.65 -1.2 l -7.35 10.1063 l -2.355 -3.14" fill="rgba(29, 161, 242, 1)"/></g>`;
-
-            btnGif.onclick = async (e) => {
-                e.preventDefault();
-                e.stopPropagation();
-                if (btnGif.classList.contains('loading')) return;
-                setStatus(btnGif, 'loading');
-
-                const el = getFilenameElements(getMainTweetUrl(cell), cell);
-                if (!el) { alert('无法获取推文信息'); setStatus(btnGif, 'download'); return; }
-
+            const resolveUrl = async (kind, index) => {
+                if (kind === 'image') {
+                    const img = images[index];
+                    if (!img) return null;
+                    return img.src.includes('name=') ? img.src.replace(/name=.*/i, 'name=4096x4096') : img.src;
+                }
                 const media = await collectMediaURLs(cell, el);
-                const targets = [
-                    ...media.gifURLs.map(u => ({ url: u, kind: 'gif' })),
-                    ...media.videoURLs.map(u => ({ url: u, kind: 'video' }))
-                ];
-                if (!targets.length) { alert('这条推文里没有 GIF 或视频'); setStatus(btnGif, 'download'); return; }
+                const list = kind === 'gif' ? media.gifURLs : media.videoURLs;
+                return list[index] || list[0] || null;
+            };
 
-                try {
-                    initRing();
-                    setRingProgress(0);
-                    showRing();
+            const attach = (media, kind, index) => {
+                const host = media.closest('a') || media.parentElement;
+                if (!host) return;
+                if (host.querySelector(':scope > .tmd-ov')) return;
+                if (getComputedStyle(host).position === 'static') host.style.position = 'relative';
+                host.classList.add('tmd-ov-host');
 
-                    // ---------- 阶段一：下载（不显示进度，进度保持 0） ----------
-                    const blobs = [];
-                    for (let i = 0; i < targets.length; i++) {
-                        const b = await downloadBlob(targets[i].url);
-                        if (b) {
-                            blobs.push(b);
-                        } else {
-                            console.warn('[TMD] 跳过下载失败的媒体:', targets[i].url);
+                const ov = document.createElement('div');
+                ov.className = 'tmd-ov';
+                host.appendChild(ov);
+
+                addBtn(ov, 'tmd-dl', '下载', TMD_ICON_DL, async (btn) => {
+                    btn.classList.add('busy');
+                    try {
+                        const url = await resolveUrl(kind, index);
+                        if (!url) throw new Error('没有可用地址');
+                        const blob = await downloadBlob(url);
+                        if (!blob) throw new Error('下载失败');
+                        const info = getMediaInfo(url);
+                        triggerSave(blob, generateFilename(el, info.typeLabel, index + 1, info.ext));
+                    } catch (err) {
+                        console.warn('[TMD] 下载失败:', err);
+                        alert('下载失败：' + err.message);
+                    } finally {
+                        setTimeout(() => btn.classList.remove('busy'), 400);
+                    }
+                });
+
+                if (kind !== 'image') {
+                    addBtn(ov, 'tmd-gifbtn', '转 GIF', TMD_ICON_GIF, async (btn) => {
+                        btn.classList.add('busy');
+                        try {
+                            const url = await resolveUrl(kind, index);
+                            if (!url) throw new Error('没有可转换的视频');
+                            initRing();
+                            setRingProgress(0);
+                            showRing();
+                            const blob = await downloadBlob(url);
+                            if (!blob) throw new Error('下载失败');
+                            const gif = await withTimeout(convertToGif(blob, setRingProgress), GIF_TIMEOUT, 'GIF 转换超时');
+                            triggerSave(gif, generateFilename(el, 'gif', index + 1, 'gif'));
+                            ringComplete(900);
+                        } catch (err) {
+                            console.warn('[TMD] GIF 失败:', err);
+                            alert('GIF 转换失败：' + err.message);
+                            ringFail(1200);
+                        } finally {
+                            setTimeout(() => btn.classList.remove('busy'), 400);
                         }
-                    }
-                    if (!blobs.length) throw new Error('所有媒体下载失败');
-
-                    // ---------- 阶段二：转换（0~100%，进度环只反映转换） ----------
-                    for (let i = 0; i < blobs.length; i++) {
-                        const gifBlob = await withTimeout(
-                            convertToGif(blobs[i], (p) => {
-                                // 多文件时按整体折算
-                                const overall = (i + p) / blobs.length;
-                                setRingProgress(overall);
-                            }),
-                            GIF_TIMEOUT,
-                            'GIF 转换超时'
-                        );
-                        triggerSave(gifBlob, generateFilename(el, 'gif', i + 1, 'gif'));
-                        if (blobs.length > 1) await new Promise(r => setTimeout(r, 500));
-                    }
-
-                    ringComplete(900);
-                    setStatus(btnGif, 'completed');
-                    setTimeout(() => setStatus(btnGif, 'download'), 2000);
-                } catch (err) {
-                    console.error('[TMD] GIF 失败:', err);
-                    alert('GIF 转换失败：' + err.message);
-                    ringFail(1200);
-                    setStatus(btnGif, 'failed');
-                    setTimeout(() => setStatus(btnGif, 'download'), 3000);
+                    });
                 }
             };
 
-            group.insertBefore(btnGif, btnDown.nextSibling);
+            images.forEach((m, i) => attach(m, 'image', i));
+            videos.forEach((m, i) => attach(m, 'video', i));
+            gifs.forEach((m, i) => attach(m, 'gif', i));
         } catch (e) {
             console.warn('[TMD] 创建按钮时出错:', e);
         }
@@ -952,14 +915,41 @@
     //  CSS
     // ============================================================
     const css = `
-    .tmd-down, .tmd-gif { margin-left: 2px !important; order: 99; display: flex !important; align-items: center; }
-    .tmd-down:hover svg, .tmd-gif:hover svg { color: rgba(29, 161, 242, 1.0); }
-    .tmd-down:hover div:first-child:not(:last-child), .tmd-gif:hover div:first-child:not(:last-child) { background-color: rgba(29, 161, 242, 0.1); }
-    .tmd-down g, .tmd-gif g { display: none; }
-    .tmd-down.download g.download, .tmd-down.loading g.loading, .tmd-down.failed g.failed, .tmd-down.completed g.completed,
-    .tmd-gif.download g.download, .tmd-gif.loading g.loading, .tmd-gif.failed g.failed, .tmd-gif.completed g.completed { display: unset; }
-    .tmd-down.loading svg g.loading, .tmd-gif.loading svg g.loading { animation: spin 1s linear infinite !important; transform-box: fill-box; transform-origin: center; }
-    @keyframes spin { 0% { transform: rotate(0deg); } 100% { transform: rotate(360deg); } }
+    /* ---- 媒体右上角悬浮按钮 ---- */
+    .tmd-ov {
+        position: absolute;
+        top: 8px;
+        right: 8px;
+        display: flex;
+        gap: 6px;
+        z-index: 6;
+        opacity: 0;
+        transition: opacity .15s ease;
+        pointer-events: none;
+    }
+    .tmd-ov-host:hover > .tmd-ov,
+    .tmd-ov:hover {
+        opacity: 1;
+        pointer-events: auto;
+    }
+    .tmd-ov-btn {
+        width: 30px;
+        height: 30px;
+        padding: 0;
+        border: 0;
+        border-radius: 9999px;
+        background: rgba(0, 0, 0, .62);
+        color: #fff;
+        display: grid;
+        place-items: center;
+        cursor: pointer;
+        backdrop-filter: blur(6px);
+        box-shadow: 0 1px 4px rgba(0, 0, 0, .3);
+    }
+    .tmd-ov-btn:hover { background: rgba(0, 0, 0, .82); }
+    .tmd-ov-btn:active { transform: scale(.94); }
+    .tmd-ov-btn svg { width: 17px; height: 17px; display: block; }
+    .tmd-ov-btn.busy { opacity: .55; cursor: progress; }
 
     /* ---- 右键菜单：去掉过渡/动画，加快弹出 ---- */
     [role="menu"], [role="menu"] *, [role="menuitem"], [role="menuitem"] * {
@@ -984,7 +974,7 @@
             if (!url) return;
             if (!getFilenameElements(url, cell)) return;
             const { images, videos, gifs } = getMediaElements(cell);
-            if (!cell.querySelector('.tmd-down') && (images.length + videos.length + gifs.length) > 0)
+            if (!cell.querySelector('.tmd-ov') && (images.length + videos.length + gifs.length) > 0)
                 createButtons(cell);
         });
     };
