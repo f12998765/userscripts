@@ -1,305 +1,515 @@
 // ==UserScript==
 // @name         X 精简版(Minimal × Pake 合并)
 // @namespace    https://github.com/typefully/minimal-twitter
-// @version      1.3.1
-// @description  去广告与抽屉、侧栏悬停显示文字+图标居中、时间线 800px、顶部原生固定、右上角常驻搜索栏、媒体/私信布局保护;脚本内数组配置左侧菜单显隐。纯 CSS 为主,页面加载前注入,无闪烁。
+// @version      2.1.5
+// @description  适配 2026 新版 X 界面:无边框时间线、左侧栏悬停展开并与内容整体居中、时间线切换合并为单个图标、去广告与抽屉。
 // @author       Minimal Theme (Typefully, MIT) × Pake (tw93, GPL-3.0) 合并精简
 // @license      MIT
 // @match        https://x.com/*
 // @match        https://twitter.com/*
-// @match        https://mobile.twitter.com/*
 // @run-at       document-start
 // @noframes
 // @grant        GM_addStyle
 // ==/UserScript==
 
 (function () {
-  'use strict';
+  "use strict";
 
   /* =====================================================
-   * 配置区(按需修改,改完保存刷新即生效)
+   * 配置区(改完保存刷新即生效)
    * ===================================================== */
 
-  // 1. 左侧栏延迟显示的秒数,0 = 立即显示(已默认关闭)
-  const SIDEBAR_REVEAL_DELAY = 0;
+  const CFG = {
+    timelineWidth: 800,        // 时间线宽度(px)
+    hideRightColumn: true,     // 隐藏整个右侧趋势栏
+    floatingSearch: false,      // 搜索框浮到右上角(先收起成图标,聚焦展开)
+    searchWidth: 260,          // 搜索展开宽度(px)
+    sidebarHoverExpand: true,   // 左侧栏悬停时展开文字
+    sidebarExpandedWidth: 250, // 展开宽度(px)
+    sidebarWide: false,        // false = 左侧栏只显示图标(宽屏也不展开文字)
+    feedSwitch: true,          // 把「为你推荐/正在关注」合并成侧栏一个图标
+    centerLayout: true,        // 侧栏与时间线作为整体居中
+    hideCompose: true,         // 隐藏侧栏的「帖子」按钮
+    hideFloating: true,        // 隐藏右下角 Grok / 聊天 悬浮球
+    suppressTooltips: true,    // 侧栏展开时屏蔽重复的原生提示气泡
+    hideAds: true,             // 去广告
+    hideDrawers: true,         // 隐藏私信/Grok 抽屉
+    breakpoint: 1024,          // 低于该宽度完全交给 X 原生布局
+  };
 
-  // 2. 左侧导航菜单显隐,把 key 填进对应数组即可
-  //    可用 key:
-  //      home=主页         explore=探索      notifications=通知
-  //      messages=私信     grok=Grok        premium=Premium
-  //      lists=列表        bookmarks=书签    jobs=工作
-  //      communities=社区  articles=文章     topics=话题
-  //      verifiedOrgs=认证机构               profile=个人资料
-  //    规则:同一项同时出现在两个数组时,以「显示」为准
-  const SHOWN_ITEMS = [];                            // 强制显示
-  const HIDDEN_ITEMS = ["grok", "premium", "lists"]; // 隐藏
+  // 左侧导航显隐。可用 key:
+  //   home explore notifications messages connect calls grok history studio
+  //   articles bookmarks lists communities premium jobs topics verifiedOrgs
+  const SHOWN_ITEMS = [];                            // 强制显示(优先于隐藏)
+  const HIDDEN_ITEMS = [
+  "connect", "messages", "calls", "studio", "articles",
+  "lists", "premium", "bookmarks", "jobs", "communities", "topics", "verifiedOrgs",
+]; // 隐藏(主页/探索/通知/历史/个人资料/Grok 保留)
 
-  // 3. 额外隐藏:没有固定 key 的杂项入口,直接写选择器
+  // 每个 key 对应的链接特征,写 href 里的一段即可
+  const ITEM_HREF = {
+    home: "/home",
+    explore: "/explore",
+    notifications: "/notifications",
+    messages: "/i/chat",
+    connect: "/i/connect_people",
+    calls: "/i/calls",
+    grok: "/i/grok",
+    history: "/i/history",
+    studio: "/i/jf/creators/studio",
+    articles: "/compose/articles",
+    bookmarks: "/i/bookmarks",
+    lists: "/lists",
+    communities: "/communities",
+    premium: "/premium",
+    jobs: "/jobs",
+    topics: "/topics",
+    verifiedOrgs: "/verified-orgs",
+  };
+
+  // 额外隐藏:没有对应 key 的杂项入口(全局生效,注意别误伤正文链接)
   const EXTRA_HIDDEN_SELECTORS = [
-    'header[role="banner"] a[data-testid="AppTabBar_Follow_Link"]',
-    'header[role="banner"] a[href*="/i/history"][role="link"]',
-    'header[role="banner"] a[href*="creators/studio"][role="link"]',
-    'header[role="banner"] h1[role="heading"]',
-    'header[role="banner"] a[href*="/i/verified-orgs-signup"][role="link"]',
-    'header[role="banner"] a[href*="supergrok"][role="link"]',
-    'header[role="banner"] a[href*="/i/grok/super"][role="link"]',
-    'header[role="banner"] a[href*="/settings/monetization"][role="link"]',
-    'header[role="banner"] a[href*="/i/premium_sign_up"][role="link"]',
+    'a[href*="quick_promote_web"]',
+    'a[href*="supergrok"]',
+    'a[href*="/settings/monetization"]',
   ];
-
-  // 4. 搜索框展开后的宽度(px)。原值 374 会压住时间线,收敛到 260
-  const SEARCH_EXPANDED_WIDTH = 260;
 
   /* =====================================================
    * 以下为实现,一般不需要改动
    * ===================================================== */
 
-  const SIDEBAR_SELECTORS = {
-    home: '[data-testid="AppTabBar_Home_Link"]',
-    explore: '[data-testid="AppTabBar_Explore_Link"]',
-    notifications: '[data-testid="AppTabBar_Notifications_Link"]',
-    messages: '[data-testid="AppTabBar_DirectMessage_Link"]',
-    grok: 'a[href*="grok"][role="link"][aria-label]',
-    premium: 'a[href*="premium"][role="link"][aria-label]',
-    lists: 'a[href*="/lists"][role="link"][aria-label]',
-    bookmarks: 'a[href*="bookmarks"]',
-    jobs: 'a[href*="jobs"]',
-    communities: 'a[href*="communities"]',
-    articles: 'a[href="/compose/articles"]',
-    topics: 'a[href*="topics"]',
-    verifiedOrgs: 'a[href*="verified-orgs"][role="link"][aria-label]',
-    profile: '[data-testid="AppTabBar_Profile_Link"]',
-  };
+  const BP = CFG.breakpoint;
+  const RAIL = "div.grid.grow > div:first-child";
+  const MAIN_COL = "div:has(> main)";
 
-  /* ---- 主样式 ---- */
+  const hiddenKeys = Object.keys(ITEM_HREF).filter(
+    (k) => HIDDEN_ITEMS.includes(k) && !SHOWN_ITEMS.includes(k)
+  );
 
-  const css = `
-    /* 1. 去广告(推广帖 / 快速推广入口) */
-    [data-testid="placementTracking"] article,
-    a[href*="quick_promote_web"] {
+  /* ---- 1. 左侧导航项隐藏(侧栏 + 弹出菜单,两处都要) ---- */
+
+  const navHideCss = hiddenKeys
+    .map((key) => {
+      const href = ITEM_HREF[key];
+      return [
+        `${RAIL} nav a[href*="${href}"]`,
+        `[role="menu"] a[href*="${href}"]`,
+        `[role="dialog"] a[href*="${href}"]`,
+      ].join(",\n");
+    })
+    .map((sels) => `${sels} { display: none !important; }`)
+    .join("\n");
+
+  /* ---- 2. 主样式 ---- */
+
+  const layoutCss = `
+    /* 侧栏悬浮:脱离栅格流,展开时不重排帖子 */
+    div.grid.grow > div:first-child {
+      position: fixed !important;
+      top: 0 !important;
+      left: var(--mt-rail-left, 80px) !important;
+      width: 72px !important;
+      height: 100vh !important;
+      z-index: 40 !important;
+    }
+    div.grid.grow > div:first-child > div {
+      height: 100vh !important;
+    }
+    /* 图标列垂直居中 */
+    div.grid.grow > div:first-child div[class*="container-type"] {
+      justify-content: center !important;
+    }
+    div.grid.grow > div:first-child nav {
+      flex: 0 0 auto !important;
+    }
+
+    /* 左侧轨道宽度固定,悬停展开时只做覆盖,不挤压内容 */
+    div.grid.grow { grid-template-columns: 72px minmax(0, 1fr) !important; }
+
+    /* 去掉所有边框:X 给 main 自带左右 1px 竖线,帖子/发帖框还有分隔线 */
+    main,
+    main article,
+    main ul > li > div,
+    main div[class*="border-divider"],
+    main div[class*="border-b"],
+    main div[class*="border-t"] {
+      border-width: 0 !important;
+      outline: none !important;
+    }
+    main article:hover,
+    main ul > li > div,
+    main ul > li > div:hover {
+      border-width: 0 !important;
+      box-shadow: none !important;
+      background-color: transparent !important;
+    }
+
+    /* 主列 800px,居中 */
+    ${MAIN_COL} { grid-template-columns: minmax(0, 1fr) 0 !important; }
+    main {
+      /* 时间线内部容器用这个变量限制宽度,覆盖后内容才会真正撑满 */
+      --x-timeline-max-width: ${CFG.timelineWidth}px;
+      width: ${CFG.timelineWidth}px !important;
+      max-width: ${CFG.timelineWidth}px !important;
+      margin: 0 auto !important;
+    }
+  `;
+
+  const sidebarWideCss = CFG.sidebarWide
+    ? ""
+    : `
+    /* 左栏保持纯图标:X 用 --x-sidebar-wide 在宽屏展开文字 */
+    div[class*="app-frame"] {
+      --x-sidebar-wide: 0 !important;
+    }
+  `;
+
+  const rightColumnCss = !CFG.hideRightColumn
+    ? ""
+    : !CFG.floatingSearch
+      ? `
+    /* 右栏整列移除,不留搜索浮层 */
+    ${MAIN_COL} > aside {
       display: none !important;
     }
-
-    /* 2. 隐藏抽屉(DM 抽屉 / Grok 抽屉 / 聊天挂件) */
-    [data-testid="DMDrawer"],
-    [data-testid="chat-drawer-root"] {
+  `
+      : `
+    /* 右栏整体隐藏,只把搜索框单独浮出来 */
+    ${MAIN_COL} > aside {
       visibility: hidden !important;
+      position: relative !important;
+      z-index: 70 !important;
     }
+    ${MAIN_COL} > aside form[role="search"] {
+      visibility: visible !important;
+      position: fixed !important;
+      top: 8px;
+      right: 12px;
+      width: 40px !important;
+      z-index: 70 !important;
+      overflow: hidden;
+      border-radius: 9999px;
+    }
+    ${MAIN_COL} > aside form[role="search"]:hover,
+    ${MAIN_COL} > aside form[role="search"]:focus-within {
+      width: ${CFG.floatingSearch ? CFG.searchWidth : 304}px !important;
+      overflow: visible;
+      box-shadow: 0 6px 22px rgba(0, 0, 0, 0.14);
+      backdrop-filter: blur(12px);
+    }
+  `;
+
+  const sidebarCss = !CFG.sidebarHoverExpand
+    ? ""
+    : `
+    /* 侧栏悬停:铺满白色底,借用 X 自己的 --x-sidebar-expanded 变量展开文字 */
+    ${RAIL} {
+      z-index: 40;
+    }
+    ${RAIL}:hover,
+    ${RAIL}:hover * {
+      --x-sidebar-expanded: 1 !important;
+    }
+    ${RAIL}:hover > div {
+      width: ${CFG.sidebarExpandedWidth}px;
+      background: var(--bg-primary, #fff);
+    }
+    ${RAIL} nav {
+      background: var(--bg-primary, #fff);
+      scrollbar-width: none;
+    }
+    ${RAIL} nav::-webkit-scrollbar {
+      width: 0;
+      height: 0;
+    }
+  `;
+
+  const tooltipCss =
+    !CFG.sidebarHoverExpand || !CFG.suppressTooltips
+      ? ""
+      : `
+    /* 文字已展开时,原生 tooltip 属于重复信息;只掐掉纯提示类浮层,菜单不受影响 */
+    html:has(${RAIL}:hover) div[role="presentation"][data-align]:not(:has(a, button)) {
+      display: none !important;
+    }
+  `;
+
+  const chromeCss = `
+    /* 侧栏杂项:*更多* 按钮、发帖按钮、右下角悬浮球 */
+    nav button[aria-label="更多菜单项"],
+    [aria-label="管理时间线"] {
+      display: none !important;
+    }
+    ${CFG.hideCompose ? "#sidebar-compose-post { display: none !important; }" : ""}
+    ${CFG.hideFloating
+      ? `div[class*="shadow-popup"]:has(button[aria-label="展开 Grok"]),
+         div[class*="shadow-popup"]:has(button[aria-label="聊天"]),
+         #x-rewind { display: none !important; }`
+      : ""}
+  `;
+
+  const tabsCss = !CFG.feedSwitch
+    ? ""
+    : `
+    /* 隐藏原有的文字切换栏 */
+    header [role="tablist"],
+    header div:has(> [role="tablist"]) {
+      display: none !important;
+    }
+    nav { padding-top: 0 !important; }
+
+    /* 用按钮实现,但外观沿用 X 原生菜单项的 class */
+    .mt-feed-switch {
+      cursor: pointer;
+      appearance: none;
+      background: transparent;
+      border: 0;
+      padding: 0;
+      font: inherit;
+      color: inherit;
+      text-align: left;
+    }
+
+    html:not(:has([role="tablist"])) .mt-feed-switch {
+      display: none !important;
+    }
+  `;
+
+  const adCss = !CFG.hideAds
+    ? ""
+    : `
+    /* 推广内容:旧版容器 + 新版通过 /i/ads 标注的帖子 */
+    [data-testid="placementTracking"],
+    article:has(a[href*="/i/ads"]) {
+      display: none !important;
+    }
+  `;
+
+  const drawerCss = !CFG.hideDrawers
+    ? ""
+    : `
+    [data-testid="DMDrawer"],
+    [data-testid="chat-drawer-root"],
     [data-testid="GrokDrawer"] {
       display: none !important;
     }
+  `;
 
-    /* 3. 右侧栏整体隐藏,搜索栏单独浮出到右上角 */
-    [data-testid="sidebarColumn"] {
-      visibility: hidden;
-      width: 0;
-      margin: 0;
-      padding: 0;
-      z-index: 1;
-    }
-    @media only screen and (min-width: 1100px) {
-      [data-testid="sidebarColumn"] form[role="search"] {
-        visibility: visible;
-        position: fixed;
-        top: 12px;
-        right: 16px;
-        width: auto;
-        z-index: 2;
+  const motionCss = `
+    @media (prefers-reduced-motion: no-preference) {
+      ${MAIN_COL} > aside form[role="search"] {
+        transition: width 0.18s ease, box-shadow 0.18s ease;
       }
-      [data-testid="sidebarColumn"] form[role="search"] input[role="combobox"] {
-        width: 150px;
-      }
-      /* 展开宽度收敛,避免压住主内容(原 374px 会重叠 70px) */
-      [data-testid="sidebarColumn"] form[role="search"]:focus-within {
-        width: ${SEARCH_EXPANDED_WIDTH}px;
-        backdrop-filter: blur(12px);
-      }
-      [data-testid="sidebarColumn"] form[role="search"] input:focus {
-        width: 100% !important;
-      }
-      div[style*="left: -12px"] {
-        left: unset;
-      }
-      div[style="left: -8px; width: 306px;"] {
-        left: unset;
-        width: ${SEARCH_EXPANDED_WIDTH}px;
+      ${RAIL} > div {
+        transition: width 0.16s ease;
       }
     }
+  `;
 
-    /* 4. 时间线 800px + 居中(≥988px) */
-    @media only screen and (min-width: 988px) {
-      main[role="main"] {
-        align-items: center;
-        overflow-x: clip;
-      }
-      [data-testid="primaryColumn"] {
-        width: 800px !important;
-        max-width: 800px !important;
-        margin: 0 auto;
-      }
-      [data-testid="primaryColumn"] > div > div:last-child,
-      [data-testid="primaryColumn"]
-        > div
-        > div:last-child
-        div:not([data-testid="dm-message-list-container"] *) {
-        max-width: unset;
-      }
+  const css = `
+    @media (min-width: ${BP}px) {
+      ${layoutCss}
+      ${sidebarWideCss}
+      ${tabsCss}
+      ${rightColumnCss}
+      ${sidebarCss}
+      ${tooltipCss}
     }
+    ${navHideCss}
+    ${chromeCss}
+    ${adCss}
+    ${drawerCss}
+    ${motionCss}
+  `.replace(/\n\s*\n+/g, "\n").trim();
 
-    /* 5. 左侧导航:固定定位 + 图标居中 + 悬停显示文字 */
-    @media only screen and (min-width: 1000px) {
-      header[role="banner"] {
-        align-items: flex-start;
-        position: fixed;
-        left: 0;
-      }
+  /* ---- 3. 注入(带自愈:样式节点被移除后自动补回) ---- */
 
-      header[role="banner"] > div > div > div {
-        justify-content: center !important;
-        padding-top: 0;
-        overflow-x: hidden;
-      }
+  const STYLE_ID = "mt-x-minimal";
+  let styleEl = null;
 
-      header[role="banner"] > div > div > div > div:last-child {
-        margin-bottom: 0 !important;
+  function inject() {
+    if (styleEl && styleEl.isConnected) return;
+    if (typeof GM_addStyle === "function") {
+      styleEl = GM_addStyle(css);
+      if (styleEl && styleEl.nodeType === 1 && !styleEl.id) {
+        try { styleEl.id = STYLE_ID; } catch (_) {}
       }
-      [data-testid="SideNav_AccountSwitcher_Button"] {
-        bottom: 12px;
-      }
-      header[role="banner"] > div > div > div > div:first-child {
-        flex-shrink: 1;
-        overflow-y: auto;
-      }
-
-      /* 文字标签:默认透明占位,悬停整列时淡入 */
-      header[role="banner"] nav[role="navigation"] > * > div > div + div:last-child,
-      [data-testid="SideNav_AccountSwitcher_Button"] > div:not(:first-child) {
-        display: inline-block;
-        opacity: 0;
-        transition: 0.5s cubic-bezier(0.2, 0.8, 0.2, 1);
-      }
-      header[role="banner"] nav[role="navigation"]:hover > * > div > div + div:last-child,
-      [data-testid="SideNav_AccountSwitcher_Button"]:hover > div:not(:first-child) {
-        opacity: 1;
-      }
-      header[role="banner"] nav[role="navigation"]:hover > * > div {
-        backdrop-filter: blur(12px);
-      }
-
-      /* 悬停热区:收回到链接内部,避免撑破 overflow 容器产生横向滚动条 */
-      header[role="banner"] nav[role="navigation"] > a {
-        position: relative;
-      }
-      header[role="banner"] nav[role="navigation"] > a::before {
-        content: "";
-        position: absolute;
-        top: 0;
-        right: 0;
-        bottom: 0;
-        left: 0;
-      }
-
-      /* 发推按钮悬浮到右下角 */
-      [data-testid="SideNav_NewTweet_Button"] {
-        position: fixed;
-        right: 16px;
-        bottom: 24px;
-      }
+      if (styleEl && styleEl.isConnected) return;
     }
-
-    /* 6. 1000–1265px 中间断点:导航固定后补回占位 */
-    @media only screen and (min-width: 1000px) and (max-width: 1265px) {
-      body {
-        padding-left: 88px;
-      }
-    }
-
-    /* 7. 左侧栏:消除横向溢出(双保险) */
-    header[role="banner"] > div > div > div > div:first-child {
-      overflow-x: hidden !important;
-      overflow-y: auto !important;
-      scrollbar-width: none !important;
-    }
-    header[role="banner"] > div > div > div > div:first-child::-webkit-scrollbar {
-      width: 0 !important;
-      height: 0 !important;
-      display: none !important;
-    }
-  `.trim().replace(/\n\s+/g, "\n");
-
-  /* ---- 左侧栏延迟淡入(默认关闭) ---- */
-
-  const revealCss =
-    SIDEBAR_REVEAL_DELAY > 0
-      ? `
-      header[role="banner"] {
-        opacity: 0;
-        animation: mt-sidebar-reveal 0.3s ease ${SIDEBAR_REVEAL_DELAY}s forwards;
-      }
-      @keyframes mt-sidebar-reveal {
-        to { opacity: 1; }
-      }
-    `.trim()
-      : "";
-
-  if (typeof GM_addStyle === "function") {
-    GM_addStyle(css + "\n" + revealCss);
-  } else {
-    const style = document.createElement("style");
-    style.textContent = css + "\n" + revealCss;
-    (document.head || document.documentElement).appendChild(style);
-  }
-
-  /* ---- 左侧菜单隐藏(独立 style 标签) ---- */
-
-  function buildSidebarHideCss() {
-    const byKey = Object.keys(SIDEBAR_SELECTORS)
-      .filter((key) => HIDDEN_ITEMS.includes(key) && !SHOWN_ITEMS.includes(key))
-      .map((key) => `header[role="banner"] ${SIDEBAR_SELECTORS[key]} { display: none !important; }`);
-    const extra = EXTRA_HIDDEN_SELECTORS.map((sel) => `${sel} { display: none !important; }`);
-    return [...byKey, ...extra].join("\n");
-  }
-
-  (function applySidebarHideCss() {
-    const el = document.createElement("style");
-    el.id = "mt-sidebar-hide";
-    el.textContent = buildSidebarHideCss();
+    const el = document.getElementById(STYLE_ID) || document.createElement("style");
+    el.id = STYLE_ID;
+    el.textContent = css;
     (document.head || document.documentElement).appendChild(el);
-  })();
+    styleEl = el;
+  }
 
-  /* ---- 加载期兜底:拦截侧栏异步插入的推广/订阅卡片 ---- */
+  inject();
 
-  (function startPromoCardPruner() {
-    const attach = () => {
-      const header = document.querySelector('header[role="banner"]');
-      if (!header) return false;
+  /* ---- 3.5 悬浮侧栏的定位 ---- */
 
-      const looksLikePromo = (el) => {
-        if (!(el instanceof HTMLElement)) return false;
-        const hasPromo = el.querySelector(
-          'a[href*="premium"], a[href*="grok"], a[href*="monetization"], a[href*="verified-orgs"]'
-        );
-        const isNavPiece = el.querySelector(
-          'nav[role="navigation"], [data-testid^="AppTabBar_"], [data-testid="SideNav_NewTweet_Button"], [data-testid="SideNav_AccountSwitcher_Button"]'
-        );
-        return !!hasPromo && !isNavPiece;
-      };
+  {
+    const syncRailLeft = () => {
+      const grid = document.querySelector("div.grid.grow");
+      if (!grid) return;
+      const left = Math.round(grid.getBoundingClientRect().left);
+      document.documentElement.style.setProperty("--mt-rail-left", left + "px");
+    };
+    syncRailLeft();
+    addEventListener("resize", syncRailLeft, { passive: true });
+    new MutationObserver(syncRailLeft).observe(document.documentElement, { childList: true });
+  }
 
-      const observer = new MutationObserver((mutations) => {
-        for (const m of mutations) {
-          for (const node of m.addedNodes) {
-            if (looksLikePromo(node)) {
-              node.style.display = "none";
-            }
-          }
-        }
-      });
-      observer.observe(header, { childList: true, subtree: true });
-      return true;
+  /* ---- 4. 时间线切换:放在左侧菜单最下面,样式沿用原生菜单项 ---- */
+
+  if (CFG.feedSwitch) {
+    const ICON_FOR_YOU =
+      '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2.2c.35 4.9 2.2 7.35 7.6 8.05-5.4.7-7.25 3.15-7.6 8.05-.35-4.9-2.2-7.35-7.6-8.05 5.4-.7 7.25-3.15 7.6-8.05z"/><path d="M18.4 14.2c.15 2.1.95 3.15 3.3 3.45-2.35.3-3.15 1.35-3.3 3.45-.15-2.1-.95-3.15-3.3-3.45 2.35-.3 3.15-1.35 3.3-3.45z"/></svg>';
+    const ICON_FOLLOWING =
+      '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8.6 3.4a3.7 3.7 0 110 7.4 3.7 3.7 0 010-7.4zm7.6 1.8a3 3 0 110 6 3 3 0 010-6zM8.6 12.4c4 0 7.1 2.2 7.1 5.6v1.2H1.5v-1.2c0-3.4 3.1-5.6 7.1-5.6zm7.6 1c2.9 0 5.3 1.8 5.3 4.4v1.4h-4.7v-1.2c0-1.9-.7-3.4-1.9-4.5.4-.1.9-.1 1.3-.1z"/></svg>';
+
+    const activeKind = () => {
+      const active = document.querySelector('[role="tablist"] [role="tab"][aria-selected="true"]');
+      return active?.getAttribute("data-pinned-timeline") || "for-you";
     };
 
-    if (!attach()) {
-      document.addEventListener("DOMContentLoaded", attach, { once: true });
+    const syncSwitch = () => {
+      const item = document.querySelector(".mt-feed-switch");
+      if (!item) return;
+      const kind = activeKind();
+      if (item.dataset.mtKind === kind) return; // 状态没变就不要动 DOM
+      item.dataset.mtKind = kind;
+      const forYou = kind !== "following";
+      const iconHost = item.querySelector('span[class*="place-items-center"]');
+      if (iconHost) iconHost.innerHTML = '<span class="flex">' + (forYou ? ICON_FOR_YOU : ICON_FOLLOWING) + "</span>";
+      const label = item.querySelector("[data-label]");
+      if (label) {
+        label.textContent = forYou ? "为你推荐" : "正在关注";
+        label.setAttribute("data-label", forYou ? "为你推荐" : "正在关注");
+      }
+      item.title = forYou ? "当前:为你推荐 · 点击切换到正在关注" : "当前:正在关注 · 点击切换到为你推荐";
+    };
+
+    const toggle = () => {
+      const tabs = [...document.querySelectorAll('[role="tablist"] [role="tab"]')];
+      if (!tabs.length) return;
+      const cur = tabs.find((t) => t.getAttribute("aria-selected") === "true");
+      const target = tabs.find((t) => t !== cur) || tabs[0];
+      target.click();
+      setTimeout(syncSwitch, 250);
+    };
+
+    const buildSwitch = () => {
+      const nav = document.querySelector("nav");
+      if (!nav) return;
+      let item = nav.querySelector(".mt-feed-switch");
+      if (!item) {
+        const template =
+          nav.querySelector('a[href*="/i/history"]') ||
+          nav.querySelector('a[href*="/i/grok"]') ||
+          nav.querySelector("a");
+        if (!template) return;
+        item = document.createElement("button");
+        item.type = "button";
+        item.className = template.className + " mt-feed-switch";
+        item.innerHTML = template.innerHTML;
+        item.setAttribute("aria-label", "切换时间线");
+        item.addEventListener("keydown", (e) => {
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            toggle();
+          }
+        });
+        nav.appendChild(item); // 菜单最下面
+      }
+      syncSwitch();
+    };
+
+    // 用事件委托:X 在悬停时会重渲染侧栏,节点会被替换,绑定在节点上的监听会丢
+    if (!window.__mtFeedSwitchBound) {
+      window.__mtFeedSwitchBound = true;
+      document.addEventListener(
+        "click",
+        (e) => {
+          if (!e.target || !e.target.closest) return;
+          if (e.target.closest(".mt-feed-switch")) {
+            e.preventDefault();
+            e.stopPropagation();
+            toggle();
+          }
+        },
+        true
+      );
     }
-  })();
+
+    buildSwitch();
+
+    let pending = false;
+    new MutationObserver(() => {
+      if (pending) return;
+      pending = true;
+      setTimeout(() => {
+        pending = false;
+        if (!document.querySelector(".mt-feed-switch")) buildSwitch();
+        else syncSwitch();
+      }, 300);
+    }).observe(document.documentElement, { childList: true, subtree: true });
+  }
+
+  /* ---- 5. 去广告:新版广告只靠"广告"角标识别,需要 JS 判断 ---- */
+
+  if (CFG.hideAds) {
+    const AD_EXACT = /^(广告|Ad|Promoted|推广|赞助内容|Sponsored)$/;
+    const AD_FOOTER = /^来自.{0,24}的广告$/;
+
+    const isAdArticle = (art) => {
+      // 第二种版式:底部有一行「来自 xxx 的广告」,可能是被拆开的多个 span
+      const text = art.innerText || "";
+      if (text) {
+        for (const line of text.split("\n")) {
+          if (AD_FOOTER.test(line.trim())) return true;
+        }
+      }
+      const top = art.getBoundingClientRect().top;
+      for (const el of art.querySelectorAll("span, a, div")) {
+        if (el.children.length) continue;
+        const t = (el.textContent || "").trim();
+        if (!t || t.length > 26) continue;
+        if (AD_FOOTER.test(t)) return true;
+        if (AD_EXACT.test(t) && el.getBoundingClientRect().top - top < 96) return true;
+      }
+      return false;
+    };
+
+    const prune = (node) => {
+      if (!(node instanceof Element)) return;
+      const arts = node.matches("article") ? [node] : [...node.querySelectorAll("article")];
+      for (const art of arts) {
+        if (art.dataset.mtAd === "1") continue;
+        if (isAdArticle(art)) {
+          art.dataset.mtAd = "1";
+          (art.closest("li") || art).style.setProperty("display", "none", "important");
+        }
+      }
+    };
+
+    prune(document.body);
+
+    let queue = [];
+    let raf = 0;
+    const flush = () => {
+      raf = 0;
+      const nodes = queue;
+      queue = [];
+      for (const n of nodes) prune(n);
+    };
+    new MutationObserver((ms) => {
+      for (const m of ms) {
+        for (const n of m.addedNodes) if (n.nodeType === 1) queue.push(n);
+      }
+      if (queue.length && !raf) raf = requestAnimationFrame(flush);
+    }).observe(document.body, { childList: true, subtree: true });
+  }
+
+  // 只观察 documentElement 的直接子节点变化,开销可忽略
+  new MutationObserver(inject).observe(document.documentElement, { childList: true });
 })();

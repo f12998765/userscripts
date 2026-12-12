@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         X/Twitter 媒体下载
-// @version      0.1.1
+// @version      0.2.0
 // @description  下载 X/Twitter 图片、视频、GIF，视频可转换为 GIF（10fps 流畅，最长 20 秒，自适应分辨率），GIF 转换进度以右下角圆环显示；图片右键菜单增加「复制图片」
 // @license      MIT
 // @match        https://twitter.com/*
@@ -261,9 +261,10 @@
     //  DOM 提取
     // ============================================================
     const getMainTweetUrl = (cell) => {
-        const t = cell.querySelector('article[data-testid="tweet"] a[href*="/status/"][role="link"] time');
-        if (t?.parentElement) return t.parentElement.href;
-        return cell.querySelector('article[data-testid="tweet"] a[href*="/status/"]')?.href || '';
+        const links = Array.from(cell.querySelectorAll('a[href*="/status/"]'));
+        // 只取属于这条推文自己的链接(排除引用推文里的)
+        const own = links.find(a => (a.closest('article') || cell) === cell);
+        return (own || links[0])?.href || '';
     };
 
     const getMediaInfo = (url) => {
@@ -283,30 +284,20 @@
     };
 
     const getMediaElements = (cell) => {
-        const images = Array.from(cell.querySelectorAll("img[src^='https://pbs.twimg.com/media/']"))
-            .filter(img =>
-                !img.closest("div[tabindex='0'][role='link']") &&
-                !img.closest("div[data-testid='previewInterstitial']") &&
-                !img.closest("div[data-testid='videoPlayer']")
-            );
+        // 新版 X:媒体都在 article 里,视频只给 poster(blob src),靠 poster 判断类型
+        const own = (el) => (el.closest('article') || cell) === cell;
+
+        const images = Array.from(cell.querySelectorAll("img[src*='pbs.twimg.com/media/']"))
+            .filter(own);
 
         const videos = [], gifs = [];
 
         cell.querySelectorAll('video').forEach(v => {
-            if (v.closest("div[tabindex='0'][role='link']")) return;
-            if (!v.closest("div[data-testid='videoPlayer']")) return;
-            if (v.src?.startsWith('https://video.twimg.com/tweet_video')) gifs.push(v);
-            else if (v.poster?.match(/\/(ext_tw_video_thumb|amplify_tw_video_thumb|amplify_video_thumb|media)\//))
-                videos.push(v);
-        });
-
-        cell.querySelectorAll('img[src]').forEach(img => {
-            if (img.closest("div[tabindex='0'][role='link']")) return;
-            if (!img.closest("div[data-testid='previewInterstitial']") &&
-                !img.closest("div[data-testid='videoPlayer']")) return;
-            if (img.src.startsWith('https://pbs.twimg.com/tweet_video_thumb/')) gifs.push(img);
-            else if (/\/ext_tw_video_thumb\/|\/amplify_tw_video_thumb\/|\/amplify_video_thumb\/|\/media\//.test(img.src))
-                videos.push(img);
+            if (!own(v)) return;
+            const poster = v.getAttribute('poster') || '';
+            if (/tweet_video_thumb/.test(poster)) gifs.push(v);
+            else if (/amplify_video_thumb|ext_tw_video_thumb|\/media\//.test(poster)) videos.push(v);
+            else videos.push(v);
         });
 
         return { images, videos, gifs };
@@ -316,21 +307,11 @@
         const m = url.match(/^https?:\/\/(?:twitter\.com|x\.com)\/([^\/]+)\/status\/(\d+)/);
         if (!m) return null;
 
-        const nameEl = cell.querySelector("div[data-testid='User-Name'] div[dir='ltr'] span");
-        const timeEl = cell.querySelector("article[data-testid='tweet'] a[href*='/status/'][role='link'] time");
-
-        let userName = 'unknown';
-        if (nameEl) {
-            userName = '';
-            nameEl.querySelectorAll('*').forEach(el => {
-                userName += el.nodeName === 'IMG' ? el.alt : (el.nodeName === 'SPAN' ? el.textContent : '');
-            });
-            userName = userName.trim() || 'unknown';
-        }
+        const timeEl = cell.querySelector('time');
 
         return {
             userId: m[1],
-            userName,
+            userName: m[1] || 'unknown',
             postId: m[2],
             postTime: timeEl?.getAttribute('datetime') || null
         };
@@ -344,11 +325,10 @@
         );
 
         const gifURLs = gifs.map(g => {
-            if (g.src.startsWith('https://pbs.twimg.com/tweet_video_thumb/')) {
-                const id = g.src.split('?')[0].split('/').pop().replace(/\.[^.]+$/, '');
-                return `https://video.twimg.com/tweet_video/${id}.mp4`;
-            }
-            return g.src;
+            const poster = g.getAttribute?.('poster') || g.src || '';
+            const m = poster.match(/tweet_video_thumb\/([^.?\/]+)/);
+            if (m) return `https://video.twimg.com/tweet_video/${m[1]}.mp4`;
+            return poster;
         });
 
         let videoURLs = [];
@@ -835,19 +815,25 @@
     // ============================================================
     const createButtons = (cell) => {
         try {
-            const group = cell.querySelector('div[role="group"]:last-of-type, ul.tweet-actions, ul.tweet-detail-actions');
+            // 新版 X 里媒体容器也可能是 role=group,必须挑带 data-engagement-action 的操作栏
+            const groups = Array.from(cell.querySelectorAll('div[role="group"], [role="group"]'));
+            const group = groups.find(g => g.querySelector('[data-engagement-action]'));
             if (!group) return;
 
-            const shareBtn = Array.from(
-                group.querySelectorAll(':scope>div>div, li.tweet-action-item>a, li.tweet-detail-action-item>a')
-            ).pop()?.parentNode;
+            // 用操作栏最后一个按钮(新版是书签)的包裹层做模板
+            const shareBtn = group.lastElementChild;
             if (!shareBtn) return;
 
             // ---- 主下载按钮（图片/视频下载，不用进度环） ----
             const btnDown = shareBtn.cloneNode(true);
             btnDown.classList.add('tmd-down', 'download');
+            btnDown.removeAttribute('data-engagement-action');
             const btnEl = btnDown.querySelector('button');
-            if (btnEl) { btnEl.removeAttribute('disabled'); btnEl.title = '下载图片和视频'; }
+            if (btnEl) {
+                btnEl.removeAttribute('disabled');
+                btnEl.setAttribute('aria-label', '下载图片和视频');
+                btnEl.title = '下载图片和视频';
+            }
             btnDown.querySelector('svg').innerHTML = `
                 <g class="download"><path d="M12 16 17.7 10.3 16.29 8.88 13 12.18 V2.59 h-2 v9.59 L7.7 8.88 6.29 10.3 Z M21 15l-.02 3.51c0 1.38-1.12 2.49-2.5 2.49H5.5C4.11 21 3 19.88 3 18.5V15h2v3.5c0 .28.22.5.5.5h12.98c.28 0 .5-.22.5-.5L19 15h2z" fill="currentColor"/></g>
                 <g class="loading"><circle cx="12" cy="12" r="10" fill="none" stroke="#1DA1F2" stroke-width="4" opacity="0.4"/><path d="M12,2 a10,10 0 0 1 10,10" fill="none" stroke="#1DA1F2" stroke-width="4" stroke-linecap="round"/></g>
@@ -879,7 +865,7 @@
                 setTimeout(() => setStatus(btnDown, 'download'), ok ? 2000 : 3000);
             };
 
-            group.insertBefore(btnDown, shareBtn.nextSibling);
+            shareBtn.insertAdjacentElement('afterend', btnDown);
 
             // ---- GIF 按钮（仅有视频/GIF 时显示，进度环只反映转换） ----
             const { gifs, videos } = getMediaElements(cell);
@@ -966,7 +952,7 @@
     //  CSS
     // ============================================================
     const css = `
-    .tmd-down, .tmd-gif { margin-left: 2px !important; order: 99; display: inline-grid; }
+    .tmd-down, .tmd-gif { margin-left: 2px !important; order: 99; display: flex !important; align-items: center; }
     .tmd-down:hover svg, .tmd-gif:hover svg { color: rgba(29, 161, 242, 1.0); }
     .tmd-down:hover div:first-child:not(:last-child), .tmd-gif:hover div:first-child:not(:last-child) { background-color: rgba(29, 161, 242, 0.1); }
     .tmd-down g, .tmd-gif g { display: none; }
@@ -992,9 +978,11 @@
     //  主循环
     // ============================================================
     const process = () => {
-        document.querySelectorAll('[data-testid="cellInnerDiv"]').forEach(cell => {
-            if (!cell.querySelector('article[data-testid="tweet"]')) return;
-            if (!getFilenameElements(getMainTweetUrl(cell), cell)) return;
+        document.querySelectorAll('article').forEach(cell => {
+            if (cell.parentElement && cell.parentElement.closest('article')) return; // 跳过引用推文里的内层 article
+            const url = getMainTweetUrl(cell);
+            if (!url) return;
+            if (!getFilenameElements(url, cell)) return;
             const { images, videos, gifs } = getMediaElements(cell);
             if (!cell.querySelector('.tmd-down') && (images.length + videos.length + gifs.length) > 0)
                 createButtons(cell);
@@ -1005,6 +993,10 @@
     const debounced = () => { clearTimeout(timer); timer = setTimeout(process, 100); };
 
     new MutationObserver(debounced).observe(document.body, { childList: true, subtree: true });
+    // 首次渲染不一定会触发 mutation,补几次主动扫描
+    process();
+    setTimeout(process, 600);
+    setTimeout(process, 2000);
     window.addEventListener('load', debounced);
     window.addEventListener('popstate', debounced);
     window.addEventListener('hashchange', debounced);
