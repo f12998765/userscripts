@@ -1,40 +1,42 @@
 // ==UserScript==
 // @name         X 精简版(Minimal × Pake 合并)
-// @namespace    https://github.com/typefully/minimal-twitter
-// @version      2.1.7
-// @description  适配 2026 新版 X 界面:无边框时间线、左侧栏悬停展开并与内容整体居中、时间线切换合并为单个图标、去广告与抽屉。
+// @version      3.0.0
+// @description  双版本兼容:新版(2026 Tailwind 布局)与旧版(React Native Web 布局)自动识别、分别适配。含无边框时间线、侧栏悬停展开、时间线切换合并、去广告与抽屉、左侧菜单显隐配置。新版全量后删除脚本内标注「旧版兼容,待删除」的整段即可。
 // @author       Minimal Theme (Typefully, MIT) × Pake (tw93, GPL-3.0) 合并精简
 // @license      MIT
 // @match        https://x.com/*
 // @match        https://twitter.com/*
+// @match        https://mobile.twitter.com/*
 // @run-at       document-start
 // @noframes
 // @grant        GM_addStyle
 // ==/UserScript==
 
-/* 2.1.7 修复记录
- * [fix-4] 左侧栏加载时闪动/跳动,共有四个来源,一并处理:
- *         a) `nav { padding-top: 0 }` 是裸选择器,把左侧栏的 nav 也顶了 → 收窄成 nav:has([role=tablist])
- *         b) 切换按钮先克隆「历史」再改成「为你推荐」,中间态可见
- *            → 插入前一次画好(换 svg + 改标签),并加 visibility 闸门(data-ready)
- *         c) X 替换 nav 后靠 300ms 去抖重建,空档肉眼可见 → 改 rAF 合帧 + 幂等 ensure()
- *         d) document.querySelector("nav") 早期可能拿到时间线的 nav → 只认 nav[aria-label="主要"]
- *
- * 2.1.6 修复记录
- * [fix-1] @run-at document-start 时 document.body 仍为 null,
- *         observe(document.body) 会抛 TypeError 并中断脚本后续所有逻辑
- *         (去广告observer 建立失败、样式自愈逻辑根本没注册、后续代码不再执行)。
- *         现在统一用 whenBody() 等 body 出现后再跑依赖 DOM 的部分。
- * [fix-2] inject() 在 documentElement 都还没有时不再抛错。
- * [fix-3] 各功能块加上 safe() 包裹,单块失败不会再拖垮整体。
- * [note]  CFG.centerLayout 目前没有被任何代码读取(仅配置项),改了不会有变化。
+/* 3.0.0 双版本兼容(2.1.7 之后全部变更合并)
+ * 背景:X 同时灰度两代界面 —— 新版(Tailwind 类名布局,如 div.grid.grow、--x-timeline-max-width)
+ *      与旧版(React Native Web,如 css- 与 r- 前缀哈希类、[data-testid=primaryColumn])。
+ *      2.1.7 只适配新版,在旧版账号上选择器几乎全落空、整脚本形同未安装。
+ * 改造(最终形态):
+ *  - 两代彻底隔离、无共用样式块:识别到新 DOM 只加载 mt-x-new(2.1.7 规则集),
+ *    旧 DOM 只加载 mt-x-old(v1.3.1 规则集),两份样式永不同时存在。
+ *    >>> 新版全量铺开后,删除标注「旧版兼容,待删除」的三段即可 <<<
+ *  - 时间线切换:仅新版主页把「为你推荐/正在关注」合并为侧栏按钮并隐藏原生栏
+ *    (html[data-mt-route] 门控,搜索页/个人主页等标签栏不误伤);
+ *    旧版保持原生标签栏原样,不隐藏、不生成按钮。
+ *  - 旧版块只保留 v1.3.1 原版规则(去广告/抽屉用旧写法,导航隐藏走 banner
+ *    范围,断点统一为 CFG.breakpoint);新版/共用规则一律不进旧版块。
+ *  - 新版专属修复:main 定宽规则补 div.grid.grow 祖先作用域防误命中;
+ *    媒体强制可见(opacity:1)防淡入丢失致 GIF/视频空白,仅新版生效。
+ *  - 鲁棒性:样式注入失败自动回退手动注入并各自自愈(盯 <head> 子节点);
+ *    EXTRA_HIDDEN_SELECTORS 接入生效;v1.3.1 的 SIDEBAR_REVEAL_DELAY 已移除。
+ *  启动时控制台会打一行 `[mt-x] 界面代际: ...`,方便确认当前走的是哪一路。
  */
 
 (function () {
   "use strict";
 
   /* =====================================================
-   * 配置区(改完保存刷新即生效)
+   * 配置区(改完保存刷新即生效) —— 两版共用同一份配置
    * ===================================================== */
 
   const CFG = {
@@ -42,12 +44,12 @@
     hideRightColumn: true,     // 隐藏整个右侧趋势栏
     floatingSearch: true,      // 搜索框浮到右上角(先收起成图标,聚焦展开)
     searchWidth: 260,          // 搜索展开宽度(px)
-    sidebarHoverExpand: true,   // 左侧栏悬停时展开文字
-    sidebarExpandedWidth: 250, // 展开宽度(px)
-    sidebarWide: false,        // false = 左侧栏只显示图标(宽屏也不展开文字)
+    sidebarHoverExpand: true,  // 左侧栏悬停时展开文字
+    sidebarExpandedWidth: 250, // 展开宽度(px,仅新版生效)
+    sidebarWide: false,        // false = 左侧栏只显示图标(宽屏也不展开文字,仅新版有此变量)
     feedSwitch: true,          // 把「为你推荐/正在关注」合并成侧栏一个图标
     centerLayout: true,        // 预留:当前压缩布局已由 CSS 完成,此项尚未接入
-    hideCompose: true,         // 隐藏侧栏的「帖子」按钮
+    hideCompose: true,         // 隐藏侧栏的「帖子」按钮(旧版关时改为悬浮到右下角)
     hideFloating: true,        // 隐藏右下角 Grok / 聊天 悬浮球
     suppressTooltips: true,    // 侧栏展开时屏蔽重复的原生提示气泡
     hideAds: true,             // 去广告
@@ -64,7 +66,8 @@
   "lists", "premium", "bookmarks", "jobs", "communities", "topics", "verifiedOrgs",
 ]; // 隐藏(主页/探索/通知/历史/个人资料/Grok 保留)
 
-  // 每个 key 对应的链接特征,写 href 里的一段即可
+  // 每个 key 对应的链接特征,写 href 里的一段即可(两版共用同一映射:
+  // 旧版 Premium 链接实际是 /i/premium_sign_up,含 /premium 子串,照样命中)
   const ITEM_HREF = {
     home: "/home",
     explore: "/explore",
@@ -93,32 +96,113 @@
   ];
 
   /* =====================================================
-   * 以下为实现,一般不需要改动
+   * 【新版界面】2026 Tailwind 布局选择器(保留区,删旧版时留这里)
    * ===================================================== */
 
   const BP = CFG.breakpoint;
-  const RAIL = "div.grid.grow > div:first-child";
-  const MAIN_COL = "div:has(> main)";
+  const RAIL_NEW = "div.grid.grow > div:first-child";
+  const MAIN_COL_NEW = "div:has(> main)";
+
+  /* =====================================================
+   * 【旧版界面】React Native Web 布局选择器
+   * ★ 旧版兼容,待删除区(1/3):新版全量后删除本段常量、
+   *   oldCss、armVariantWatch 的旧分支、whenBody 里的旧版启动分支。
+   *   (旧版锚点已于 2026-12-22 在真实旧版页面上逐个实测命中)
+   * ===================================================== */
+
+  const OLD = {
+    banner: 'header[role="banner"]',
+    rightCol: '[data-testid="sidebarColumn"]',
+    primaryCol: '[data-testid="primaryColumn"]',
+  };
+
+  // 旧版 banner 内额外杂项入口(取自 v1.3.1,只在旧版生效)
+  const OLD_EXTRA_HIDDEN = [
+    'header[role="banner"] a[data-testid="AppTabBar_Follow_Link"]',
+    'header[role="banner"] a[href*="/i/history"][role="link"]',
+    'header[role="banner"] a[href*="creators/studio"][role="link"]',
+    'header[role="banner"] h1[role="heading"]',
+    'header[role="banner"] a[href*="/i/verified-orgs-signup"][role="link"]',
+    'header[role="banner"] a[href*="supergrok"][role="link"]',
+    'header[role="banner"] a[href*="/i/grok/super"][role="link"]',
+    'header[role="banner"] a[href*="/settings/monetization"][role="link"]',
+    'header[role="banner"] a[href*="/i/premium_sign_up"][role="link"]',
+  ];
 
   const hiddenKeys = Object.keys(ITEM_HREF).filter(
     (k) => HIDDEN_ITEMS.includes(k) && !SHOWN_ITEMS.includes(k)
   );
 
-  /* ---- 1. 左侧导航项隐藏(侧栏 + 弹出菜单,两处都要) ---- */
+  /* ---- 1. 左侧导航项隐藏:按代际拆三路,各自跟随所属 CSS 块加载 ---- */
 
-  const navHideCss = hiddenKeys
-    .map((key) => {
-      const href = ITEM_HREF[key];
-      return [
-        `${RAIL} nav a[href*="${href}"]`,
-        `[role="menu"] a[href*="${href}"]`,
-        `[role="dialog"] a[href*="${href}"]`,
-      ].join(",\n");
-    })
+  // 弹出菜单 / 对话框:两代同构,常驻共用块
+  const navHideSharedCss = hiddenKeys
+    .map((key) =>
+      [
+        `[role="menu"] a[href*="${ITEM_HREF[key]}"]`,
+        `[role="dialog"] a[href*="${ITEM_HREF[key]}"]`,
+      ].join(",\n")
+    )
     .map((sels) => `${sels} { display: none !important; }`)
     .join("\n");
 
-  /* ---- 2. 主样式 ---- */
+  // 新版侧栏范围:只进 mt-x-new
+  const navHideNewCss = hiddenKeys
+    .map((key) => `${RAIL_NEW} nav a[href*="${ITEM_HREF[key]}"] { display: none !important; }`)
+    .join("\n");
+
+  // 旧版 banner 范围:只进 mt-x-old
+  const navHideOldCss = hiddenKeys
+    .map((key) => `${OLD.banner} nav a[href*="${ITEM_HREF[key]}"] { display: none !important; }`)
+    .join("\n");
+
+  const extraHideCss = EXTRA_HIDDEN_SELECTORS.map(
+    (sel) => `${sel} { display: none !important; }`
+  ).join("\n");
+
+  /* ---- 2. 新版块的去广告/抽屉规则(原 2.1.7,随 mt-x-new 加载) ---- */
+
+  const adCssNew = !CFG.hideAds
+    ? ""
+    : `
+    /* 推广内容:容器本身隐藏(2.1.7 原样) */
+    [data-testid="placementTracking"] {
+      display: none !important;
+    }
+  `;
+
+  const drawerCssNew = !CFG.hideDrawers
+    ? ""
+    : `
+    [data-testid="DMDrawer"],
+    [data-testid="chat-drawer-root"],
+    [data-testid="GrokDrawer"] {
+      display: none !important;
+    }
+  `;
+
+  // 时间线切换按钮外观(仅新版生成按钮,随 mt-x-new 加载)
+  const feedSwitchCss = `
+    .mt-feed-switch {
+      cursor: pointer;
+      appearance: none;
+      background: transparent;
+      border: 0;
+      padding: 0;
+      font: inherit;
+      color: inherit;
+      text-align: left;
+      /* 内容画完之前先不显示:避免"先克隆出历史、再改成为你推荐"的中间态被看见 */
+      visibility: hidden;
+    }
+    .mt-feed-switch[data-ready="1"] {
+      visibility: visible;
+    }
+  `.replace(/\n\s*\n+/g, "\n").trim();
+
+  /* =====================================================
+   * 【新版界面】专属样式(原 2.1.7,补了祖先作用域防旧版误命中)
+   * ===================================================== */
 
   const layoutCss = `
     /* 侧栏悬浮:脱离栅格流,展开时不重排帖子 */
@@ -162,9 +246,10 @@
       background-color: transparent !important;
     }
 
-    /* 主列 800px,居中 */
-    ${MAIN_COL} { grid-template-columns: minmax(0, 1fr) 0 !important; }
-    main {
+    /* 主列居中:div:has(> main) 的作用域收进 div.grid.grow,
+       否则在旧版也会命中 main 的父级(旧版无 grid 容器,该规则无效果但语义不干净) */
+    div.grid.grow ${MAIN_COL_NEW} { grid-template-columns: minmax(0, 1fr) 0 !important; }
+    div.grid.grow main {
       /* 时间线内部容器用这个变量限制宽度,覆盖后内容才会真正撑满 */
       --x-timeline-max-width: ${CFG.timelineWidth}px;
       width: ${CFG.timelineWidth}px !important;
@@ -182,23 +267,23 @@
     }
   `;
 
-  const rightColumnCss = !CFG.hideRightColumn
+  const rightColumnCssNew = !CFG.hideRightColumn
     ? ""
     : !CFG.floatingSearch
       ? `
     /* 右栏整列移除,不留搜索浮层 */
-    ${MAIN_COL} > aside {
+    div.grid.grow ${MAIN_COL_NEW} > aside {
       display: none !important;
     }
   `
       : `
     /* 右栏整体隐藏,只把搜索框单独浮出来 */
-    ${MAIN_COL} > aside {
+    div.grid.grow ${MAIN_COL_NEW} > aside {
       visibility: hidden !important;
       position: relative !important;
       z-index: 70 !important;
     }
-    ${MAIN_COL} > aside form[role="search"] {
+    div.grid.grow ${MAIN_COL_NEW} > aside form[role="search"] {
       visibility: visible !important;
       position: fixed !important;
       top: 8px;
@@ -208,56 +293,68 @@
       overflow: hidden;
       border-radius: 9999px;
     }
-    ${MAIN_COL} > aside form[role="search"]:hover,
-    ${MAIN_COL} > aside form[role="search"]:focus-within {
-      width: ${CFG.floatingSearch ? CFG.searchWidth : 304}px !important;
+    div.grid.grow ${MAIN_COL_NEW} > aside form[role="search"]:hover,
+    div.grid.grow ${MAIN_COL_NEW} > aside form[role="search"]:focus-within {
+      width: ${CFG.searchWidth}px !important;
       overflow: visible;
       box-shadow: 0 6px 22px rgba(0, 0, 0, 0.14);
       backdrop-filter: blur(12px);
     }
   `;
 
-  const sidebarCss = !CFG.sidebarHoverExpand
+  const sidebarCssNew = !CFG.sidebarHoverExpand
     ? ""
     : `
     /* 侧栏悬停:铺满白色底,借用 X 自己的 --x-sidebar-expanded 变量展开文字 */
-    ${RAIL} {
+    ${RAIL_NEW} {
       z-index: 40;
     }
-    ${RAIL}:hover,
-    ${RAIL}:hover * {
+    ${RAIL_NEW}:hover,
+    ${RAIL_NEW}:hover * {
       --x-sidebar-expanded: 1 !important;
     }
-    ${RAIL}:hover > div {
+    ${RAIL_NEW}:hover > div {
       width: ${CFG.sidebarExpandedWidth}px;
       background: var(--bg-primary, #fff);
     }
-    ${RAIL} nav {
+    ${RAIL_NEW} nav {
       background: var(--bg-primary, #fff);
       scrollbar-width: none;
     }
-    ${RAIL} nav::-webkit-scrollbar {
+    ${RAIL_NEW} nav::-webkit-scrollbar {
       width: 0;
       height: 0;
     }
   `;
 
-  const tooltipCss =
+  const tooltipCssNew =
     !CFG.sidebarHoverExpand || !CFG.suppressTooltips
       ? ""
       : `
     /* 文字已展开时,原生 tooltip 属于重复信息;只掐掉纯提示类浮层,菜单不受影响 */
-    html:has(${RAIL}:hover) div[role="presentation"][data-align]:not(:has(a, button)) {
+    html:has(${RAIL_NEW}:hover) div[role="presentation"][data-align]:not(:has(a, button)) {
       display: none !important;
     }
   `;
 
-  const chromeCss = `
-    /* 侧栏杂项:*更多* 按钮、发帖按钮、右下角悬浮球 */
-    nav button[aria-label="更多菜单项"],
-    [aria-label="管理时间线"] {
+  const tabsCssNew = !CFG.feedSwitch
+    ? ""
+    : `
+    /* 隐藏原有的文字切换栏:仅主页生效 —— 用 html[data-mt-route="home"] 门控,
+       否则搜索页筛选栏、个人主页标签等 header 内的 tablist 会被一并误杀。
+       路由属性由 syncRouteAttr() 在启动时与每次 SPA 跳转时维护。 */
+    html[data-mt-route="home"] header [role="tablist"],
+    html[data-mt-route="home"] header div:has(> [role="tablist"]) {
       display: none !important;
     }
+    /* 只清掉"装着切换栏的那个 nav"的上内边距(同样仅主页) */
+    html[data-mt-route="home"] nav:has([role="tablist"]) {
+      padding-top: 0 !important;
+    }
+  `;
+
+  const chromeCssNew = `
+    /* 侧栏杂项(新版):发帖按钮、右下角悬浮球 */
     ${CFG.hideCompose ? "#sidebar-compose-post { display: none !important; }" : ""}
     ${CFG.hideFloating
       ? `div[class*="shadow-popup"]:has(button[aria-label="展开 Grok"]),
@@ -266,91 +363,228 @@
       : ""}
   `;
 
-  const tabsCss = !CFG.feedSwitch
-    ? ""
-    : `
-    /* 隐藏原有的文字切换栏 */
-    header [role="tablist"],
-    header div:has(> [role="tablist"]) {
-      display: none !important;
-    }
-    /* 只清掉"装着切换栏的那个 nav"的上内边距。
-       原来写成裸 nav,会连左侧栏一起顶动 —— 加载时整列上下跳一下就是这个。 */
-    nav:has([role="tablist"]) {
-      padding-top: 0 !important;
-    }
-
-    /* 用按钮实现,但外观沿用 X 原生菜单项的 class */
-    .mt-feed-switch {
-      cursor: pointer;
-      appearance: none;
-      background: transparent;
-      border: 0;
-      padding: 0;
-      font: inherit;
-      color: inherit;
-      text-align: left;
-      /* 内容画完之前先不显示:避免"先克隆出历史、再改成为你推荐"的中间态被看见。
-         不再用 :has([role=tablist]) 做 display 开关,那会让按钮整体闪进闪出。 */
-      visibility: hidden;
-    }
-    .mt-feed-switch[data-ready="1"] {
-      visibility: visible;
-    }
-  `;
-
-  const adCss = !CFG.hideAds
-    ? ""
-    : `
-    /* 推广内容:旧版容器 + 新版通过 /i/ads 标注的帖子 */
-    [data-testid="placementTracking"],
-    article:has(a[href*="/i/ads"]) {
-      display: none !important;
-    }
-  `;
-
-  const drawerCss = !CFG.hideDrawers
-    ? ""
-    : `
-    [data-testid="DMDrawer"],
-    [data-testid="chat-drawer-root"],
-    [data-testid="GrokDrawer"] {
-      display: none !important;
-    }
-  `;
-
-  const motionCss = `
+  const motionCssNew = `
     @media (prefers-reduced-motion: no-preference) {
-      ${MAIN_COL} > aside form[role="search"] {
+      div.grid.grow ${MAIN_COL_NEW} > aside form[role="search"] {
         transition: width 0.18s ease, box-shadow 0.18s ease;
       }
-      ${RAIL} > div {
+      ${RAIL_NEW} > div {
         transition: width 0.16s ease;
       }
     }
   `;
 
-  const css = `
+  const newCss = `
+    /* 左侧导航项隐藏(新版侧栏范围,随 mt-x-new 一起加载) */
+    ${navHideNewCss}
+    /* 以下原共用块规则现只属新版:菜单/弹窗范围导航隐藏、
+       杂项入口、管理时间线按钮、媒体防空白、去广告、抽屉、切换按钮外观 */
+    ${navHideSharedCss}
+    ${extraHideCss}
+    [aria-label="管理时间线"] { display: none !important; }
+    [data-testid="tweetPhoto"] img,
+    [data-testid="tweetPhoto"] video,
+    article video { opacity: 1 !important; }
+    ${adCssNew}
+    ${drawerCssNew}
+    ${feedSwitchCss}
     @media (min-width: ${BP}px) {
       ${layoutCss}
       ${sidebarWideCss}
-      ${tabsCss}
-      ${rightColumnCss}
-      ${sidebarCss}
-      ${tooltipCss}
+      ${tabsCssNew}
+      ${rightColumnCssNew}
+      ${sidebarCssNew}
+      ${tooltipCssNew}
     }
-    ${navHideCss}
-    ${chromeCss}
-    ${adCss}
-    ${drawerCss}
-    ${motionCss}
+    ${chromeCssNew}
+    ${motionCssNew}
+  `.replace(/\n\s*\n+/g, "\n").trim();
+
+  /* =====================================================
+   * 【旧版界面】专属样式 —— 兼容层,待删除区(2/3)
+   * 取自 v1.3.1 旧版代码,逐条对齐上方 CFG:
+   *  - 时间线宽度走 primaryColumn(旧版不消费 --x-timeline-max-width)
+   *  - 断点由 v1.3.1 的 988/1000/1100 统一收敛到 CFG.breakpoint
+   *  - 发帖按钮:hideCompose 时隐藏,否则保留旧版「悬浮到右下角」行为
+   *  - 推广帖隐藏改为容器级(实测旧版 placementTracking 下已无 article 子层)
+   * ===================================================== */
+
+  const oldRightColCss = !CFG.hideRightColumn
+    ? ""
+    : !CFG.floatingSearch
+      ? `
+    /* 右栏整列移除 */
+    ${OLD.rightCol} {
+      display: none !important;
+    }
+  `
+      : `
+    /* 右栏整体收起(旧版靠 visibility + width:0,子元素 form 仍可浮出) */
+    ${OLD.rightCol} {
+      visibility: hidden;
+      width: 0;
+      margin: 0;
+      padding: 0;
+      z-index: 1;
+    }
+    ${OLD.rightCol} form[role="search"] {
+      visibility: visible;
+      position: fixed;
+      top: 12px;
+      right: 16px;
+      width: auto;
+      z-index: 70;
+    }
+    ${OLD.rightCol} form[role="search"] input[role="combobox"] {
+      width: 150px;
+    }
+    /* 展开宽度收敛到 searchWidth,避免压住主内容(原 374px 会重叠) */
+    ${OLD.rightCol} form[role="search"]:focus-within {
+      width: ${CFG.searchWidth}px;
+      backdrop-filter: blur(12px);
+    }
+    ${OLD.rightCol} form[role="search"] input:focus {
+      width: 100% !important;
+    }
+    div[style*="left: -12px"] {
+      left: unset;
+    }
+    div[style="left: -8px; width: 306px;"] {
+      left: unset;
+      width: ${CFG.searchWidth}px;
+    }
+  `;
+
+  const oldHoverLabelCss = !CFG.sidebarHoverExpand
+    ? ""
+    : `
+    /* 文字标签:默认透明占位,悬停整列时淡入 */
+    ${OLD.banner} nav[role="navigation"] > * > div > div + div:last-child,
+    [data-testid="SideNav_AccountSwitcher_Button"] > div:not(:first-child) {
+      display: inline-block;
+      opacity: 0;
+      transition: 0.5s cubic-bezier(0.2, 0.8, 0.2, 1);
+    }
+    ${OLD.banner} nav[role="navigation"]:hover > * > div > div + div:last-child,
+    [data-testid="SideNav_AccountSwitcher_Button"]:hover > div:not(:first-child) {
+      opacity: 1;
+    }
+    ${OLD.banner} nav[role="navigation"]:hover > * > div {
+      backdrop-filter: blur(12px);
+    }
+    /* 悬停热区:收回到链接内部,避免撑破 overflow 容器产生横向滚动条 */
+    ${OLD.banner} nav[role="navigation"] > a {
+      position: relative;
+    }
+    ${OLD.banner} nav[role="navigation"] > a::before {
+      content: "";
+      position: absolute;
+      top: 0;
+      right: 0;
+      bottom: 0;
+      left: 0;
+    }
+  `;
+
+  const oldTooltipCss =
+    !CFG.sidebarHoverExpand || !CFG.suppressTooltips
+      ? ""
+      : `
+    html:has(${OLD.banner}:hover) div[role="presentation"][data-align]:not(:has(a, button)) {
+      display: none !important;
+    }
+  `;
+
+  const oldCss = `
+    /* 左侧导航项隐藏(旧版 banner 范围,随 mt-x-old 一起加载) */
+    ${navHideOldCss}
+    /* 去广告/抽屉按旧版原版写法(v1.3.1),不与新版容器规则混用 */
+    ${!CFG.hideAds ? `[data-testid="placementTracking"] article { display: none !important; }` : ""}
+    ${!CFG.hideDrawers ? `[data-testid="DMDrawer"], [data-testid="chat-drawer-root"] { visibility: hidden !important; } [data-testid="GrokDrawer"] { display: none !important; }` : ""}
+    /* 旧版 banner 内额外杂项入口 */
+    ${OLD_EXTRA_HIDDEN.map((sel) => `${sel} { display: none !important; }`).join("\n")}
+
+    @media (min-width: ${BP}px) {
+      /* 时间线定宽居中(旧版锚点) */
+      main[role="main"] {
+        align-items: center;
+        overflow-x: clip;
+      }
+      ${OLD.primaryCol} {
+        width: ${CFG.timelineWidth}px !important;
+        max-width: ${CFG.timelineWidth}px !important;
+        margin: 0 auto;
+      }
+      ${OLD.primaryCol} > div > div:last-child,
+      ${OLD.primaryCol} > div > div:last-child div:not([data-testid="dm-message-list-container"] *) {
+        max-width: unset;
+      }
+
+      /* 切换栏:旧版保持原生「为你推荐/正在关注」标签原样,不隐藏、不合并到侧栏
+         (feedSwitch 的合并行为仅新版启用,见 whenBody 的启动门控) */
+
+      /* 左侧栏:固定定位 + 图标居中(悬停标签见 oldHoverLabelCss) */
+      ${OLD.banner} {
+        align-items: flex-start;
+        position: fixed;
+        left: 0;
+      }
+      ${OLD.banner} > div > div > div {
+        justify-content: center !important;
+        padding-top: 0;
+        overflow-x: hidden;
+      }
+      ${OLD.banner} > div > div > div > div:last-child {
+        margin-bottom: 0 !important;
+      }
+      [data-testid="SideNav_AccountSwitcher_Button"] {
+        bottom: 12px;
+      }
+      ${OLD.banner} > div > div > div > div:first-child {
+        flex-shrink: 1;
+        overflow-y: auto;
+      }
+      ${oldHoverLabelCss}
+      ${oldTooltipCss}
+
+      ${oldRightColCss}
+
+      /* 发帖按钮:hideCompose 时隐藏,否则沿用旧版悬浮到右下角 */
+      ${CFG.hideCompose
+        ? `[data-testid="SideNav_NewTweet_Button"] { display: none !important; }`
+        : `[data-testid="SideNav_NewTweet_Button"] { position: fixed; right: 16px; bottom: 24px; }`}
+    }
+
+    /* 中间断点:导航固定后补回占位 */
+    @media (min-width: ${BP}px) and (max-width: 1265px) {
+      body {
+        padding-left: 88px;
+      }
+    }
+
+    /* 左侧栏:消除横向溢出(双保险) */
+    ${OLD.banner} > div > div > div > div:first-child {
+      overflow-x: hidden !important;
+      overflow-y: auto !important;
+      scrollbar-width: none !important;
+    }
+    ${OLD.banner} > div > div > div > div:first-child::-webkit-scrollbar {
+      width: 0 !important;
+      height: 0 !important;
+      display: none !important;
+    }
+
+    /* 右下角悬浮球(旧版是裸 button,侧栏里的 Grok 是 <a> 不受影响) */
+    ${CFG.hideFloating
+      ? `button[aria-label="Grok"], button[aria-label="聊天"] { display: none !important; }`
+      : ""}
   `.replace(/\n\s*\n+/g, "\n").trim();
 
   /* =====================================================
    * [fix-1] DOM 就绪工具
    * document-start 阶段 document.body === null,
    * 对它调用 MutationObserver.observe() / 读 innerText 都会失败。
-   * 所以:样式可以立刻注入,其余逻辑等 body 出现。
+   * 样式可以立刻注入,其余逻辑等 body 出现。
    * ===================================================== */
 
   function whenBody(fn) {
@@ -385,42 +619,144 @@
     }
   }
 
-  /* ---- 3. 注入(带自愈:样式节点被移除后自动补回) ---- */
+  /* ---- 界面代际检测(新版特征优先,旧版特征次之) ---- */
 
-  const STYLE_ID = "mt-x-minimal";
-  let styleEl = null;
-
-  function inject() {
-    if (styleEl && styleEl.isConnected) return;
-    if (typeof GM_addStyle === "function") {
-      styleEl = GM_addStyle(css);
-      if (styleEl && styleEl.nodeType === 1 && !styleEl.id) {
-        try { styleEl.id = STYLE_ID; } catch (_) {}
-      }
-      if (styleEl && styleEl.isConnected) return;
+  function detectVariant() {
+    if (document.querySelector("div.grid.grow")) return "new";
+    if (
+      document.querySelector('[data-testid="primaryColumn"]') ||
+      document.getElementById("react-native-stylesheet") ||
+      document.querySelector('header[role="banner"] [data-testid^="AppTabBar_"]')
+    ) {
+      return "old";
     }
-    const host = document.head || document.documentElement;
-    if (!host) return; // [fix-2] 极早期连 documentElement 都没有,等下一次观察回调
-    const el = document.getElementById(STYLE_ID) || document.createElement("style");
-    el.id = STYLE_ID;
-    el.textContent = css;
-    host.appendChild(el);
-    styleEl = el;
+    return "unknown";
   }
 
-  inject();
+  let variant = "unknown";
 
-  // 只观察 documentElement 的直接子节点变化,开销可忽略
-  const watchRoot = () => {
-    if (!document.documentElement) {
-      whenBody(watchRoot);
-      return;
+  /* ---- 路由标记:切换栏只在主页隐藏,靠 <html data-mt-route> 门控 CSS ---- */
+
+  function isHomeRoute() {
+    const p = location.pathname;
+    return p === "/home" || p === "/";
+  }
+
+  function syncRouteAttr() {
+    try {
+      const next = isHomeRoute() ? "home" : "other";
+      if (document.documentElement.dataset.mtRoute !== next) {
+        document.documentElement.dataset.mtRoute = next;
+      }
+    } catch (e) {}
+  }
+
+  // SPA 内跳转(pushState)不触发 popstate,ensure() 里的同步是主要更新渠道;
+  // 这里再补一个 popstate 兜底(浏览器前进/后退)。
+  addEventListener("popstate", syncRouteAttr, { passive: true });
+
+  /* ---- 3. 注入(三份样式各一个 id,带自愈:节点被移除后自动补回) ---- */
+
+  const cssRegistry = new Map(); // id -> text
+
+  function injectCss(id, text) {
+    cssRegistry.set(id, text);
+    if (document.getElementById(id)) return;
+    let el = null;
+    try {
+      if (typeof GM_addStyle === "function") {
+        el = GM_addStyle(text);
+        if (el && el.nodeType === 1) el.id = id;
+      }
+    } catch (e) {
+      el = null; // GM_addStyle 抛错就走手动路径,绝不让整脚本陪葬
     }
-    new MutationObserver(inject).observe(document.documentElement, { childList: true });
-  };
-  watchRoot();
+    if (el && el.isConnected) return;
+    const host = document.head || document.documentElement;
+    if (!host) return; // 极早期连 documentElement 都没有,等下一次观察回调
+    const node = el && el.nodeType === 1 ? el : document.createElement("style");
+    node.id = id;
+    if (!node.textContent) node.textContent = text;
+    host.appendChild(node);
+  }
 
-  /* ---- 3.5 悬浮侧栏的定位 ---- */
+  // 样式节点被 X/React 移除后补回:直接盯 <head> 的子节点变化
+  // (只盯 documentElement 直属子节点会漏掉 head 内部的移除,这点已修)
+  let selfHealStarted = false;
+  function watchStyleSelfHeal() {
+    if (selfHealStarted) return;
+    selfHealStarted = true;
+    const heal = () => {
+      for (const [id, text] of [...cssRegistry]) {
+        if (!document.getElementById(id)) {
+          cssRegistry.delete(id);
+          safe("reinject-" + id, () => injectCss(id, text));
+        }
+      }
+    };
+    const attach = () => {
+      if (document.head) {
+        new MutationObserver(heal).observe(document.head, { childList: true });
+      }
+      document.addEventListener("DOMContentLoaded", heal, { once: true });
+    };
+    if (document.head) attach();
+    else document.addEventListener("DOMContentLoaded", attach, { once: true });
+  }
+
+  // 路由属性先落上,切换栏的门控样式从第一帧起就按当前页面生效(无闪动)
+  syncRouteAttr();
+
+  // 无共用块:代际样式等 armVariantWatch 识别完成后再注入对应版本的那一份
+  watchStyleSelfHeal();
+
+  /* =====================================================
+   * 代际识别 + 隔离加载:检测到旧 DOM 只注入 mt-x-old,
+   * 检测到新 DOM 只注入 mt-x-new,两份样式永不同时存在,
+   * 也没有任何共用样式块,两代彻底隔离。
+   * 页面解析早期就能在 <head> 里看到 react-native-stylesheet,
+   * 通常第一轮观察即命中,代际样式仍赶在首绘前就位。
+   * (删旧版时:删本函数的 old 分支与 mt-x-old 注入,保留 new 分支。)
+   * ===================================================== */
+
+  function armVariantWatch() {
+    let done = false;
+    const check = () => {
+      if (done) return true;
+      variant = detectVariant();
+      if (variant === "new") {
+        done = true;
+        safe("inject-new", () => injectCss("mt-x-new", newCss));
+        console.info("[mt-x] 界面代际: 新版(Tailwind 布局),已加载 mt-x-new");
+        return true;
+      }
+      if (variant === "old") {
+        done = true;
+        safe("inject-old", () => injectCss("mt-x-old", oldCss));
+        console.info("[mt-x] 界面代际: 旧版(React Native Web),已加载 mt-x-old");
+        return true;
+      }
+      return false;
+    };
+    if (check()) return;
+    const mo = new MutationObserver(() => {
+      if (check()) mo.disconnect();
+    });
+    if (document.documentElement) {
+      mo.observe(document.documentElement, { childList: true, subtree: true });
+    }
+    document.addEventListener(
+      "DOMContentLoaded",
+      () => {
+        if (!check()) mo.disconnect();
+      },
+      { once: true }
+    );
+  }
+
+  armVariantWatch();
+
+  /* ---- 4.【新版专属】侧栏悬浮定位 ---- */
 
   function initRail() {
     const syncRailLeft = () => {
@@ -434,24 +770,39 @@
     new MutationObserver(syncRailLeft).observe(document.documentElement, { childList: true });
   }
 
-  /* ---- 4. 时间线切换:放在左侧菜单最下面,样式沿用原生菜单项 ---- */
+  /* ---- 5.【两版共用】时间线切换:放在左侧菜单最下面 ---- */
 
   function initFeedSwitch() {
     const ICON_FOR_YOU =
-      '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2.2c.35 4.9 2.2 7.35 7.6 8.05-5.4.7-7.25 3.15-7.6 8.05-.35-4.9-2.2-7.35-7.6-8.05 5.4-.7 7.25-3.15 7.6-8.05z"/><path d="M18.4 14.2c.15 2.1.95 3.15 3.3 3.45-2.35.3-3.15 1.35-3.3 3.45-.15-2.1-.95-3.15-3.3-3.45 2.35-.3 3.15-1.35 3.3-3.45z"/></svg>';
+      '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2.2c.35 4.9 2.2 7.35 7.6 8.05-5.4.7-7.25 3.15-7.6 8.05-.35-4.9-2.2-7.35-7.6-8.05 5.4-.7 7.25-3.15 7.6-8.05z"/><path d="M18.4 14.2c.15 2.1.95 3.15 3.3 3.45-2.35.3-3.15 1.35-3.3 3.45-.15-2.1-.95-3.15-3.3-3.45 2.35-.3 3.15-1.35-3.3-3.45 2.35-.3 3.15-1.35-3.3-3.45 2.35-.3 3.15-1.35-3.3-3.45z"/></svg>';
     const ICON_FOLLOWING =
-      '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8.6 3.4a3.7 3.7 0 110 7.4 3.7 3.7 0 010-7.4zm7.6 1.8a3 3 0 110 6 3 3 0 010-6zM8.6 12.4c4 0 7.1 2.2 7.1 5.6v1.2H1.5v-1.2c0-3.4 3.1-5.6 7.1-5.6zm7.6 1c2.9 0 5.3 1.8 5.3 4.4v1.4h-4.7v-1.2c0-1.9-.7-3.4-1.9-4.5.4-.1.9-.1 1.3-.1z"/></svg>';
+      '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8.6 3.4a3.7 3.7 0 110 7.4 3.7 3.7 0 010-7.4zm7.6 1.8a3 3 0 110 6 3 3 0 010-6zM8.6 12.4c4 0 7.1 2.2 7.1 5.6v1.2H1.5v-1.2c0-3.4 3.1-5.6 7.1-5.6zm7.6 1c2.9 0 5.3 1.8 5.3 4.4v1.4h-4.7v-1.2c0-1.9-.7-3.4-1.9-4.5.4-.1.9-.9 1.3-.9z"/></svg>';
 
     // 只认主导航。原来用 document.querySelector("nav"),加载早期可能拿到时间线那个 nav,
     // 按钮会被插进错误容器,随后整块被 X 换掉 —— 表现为"出现→消失→再出现"。
+    // (旧版同理:主 nav 的 aria-label 同样是「主要」,且含 /home 链接兜底)
     const feedNav = () =>
       document.querySelector('nav[aria-label="主要"]') ||
       [...document.querySelectorAll("nav")].find((n) => n.querySelector('a[href="/home"]')) ||
       null;
 
+    // 只认主页时间线的 tablist:优先带 data-pinned-timeline 的那个;
+    // 搜索页筛选栏、个人主页标签等不是时间线开关,一律不碰
+    const homeTablist = () =>
+      document.querySelector('[role="tablist"]:has([data-pinned-timeline])') ||
+      // 主页兜底:新版 tablist 在 header 里,旧版在 primaryColumn 里(不在 header 下)
+      (isHomeRoute()
+        ? document.querySelector('header [role="tablist"]') ||
+          document.querySelector('[data-testid="primaryColumn"] [role="tablist"]')
+        : null);
+
     const activeKind = () => {
-      const active = document.querySelector('[role="tablist"] [role="tab"][aria-selected="true"]');
-      return active?.getAttribute("data-pinned-timeline") || "for-you";
+      const tl = homeTablist();
+      const active = tl?.querySelector('[role="tab"][aria-selected="true"]');
+      const pinned = active?.getAttribute("data-pinned-timeline");
+      if (pinned) return pinned;
+      // 旧版标签没有 data-pinned-timeline 时按文案推断选中项
+      return /关注|following/i.test(active?.textContent || "") ? "following" : "for-you";
     };
 
     // 只改内容、不动结构;状态没变就一行 DOM 都不写
@@ -472,7 +823,10 @@
     };
 
     const toggle = () => {
-      const tabs = [...document.querySelectorAll('[role="tablist"] [role="tab"]')];
+      if (!isHomeRoute()) return; // 非主页时侧栏按钮本就隐藏,双保险
+      const tl = homeTablist();
+      if (!tl) return;
+      const tabs = [...tl.querySelectorAll('[role="tab"]')];
       if (!tabs.length) return;
       const cur = tabs.find((t) => t.getAttribute("aria-selected") === "true");
       const target = tabs.find((t) => t !== cur) || tabs[0];
@@ -508,16 +862,44 @@
 
     let nav = null;
 
+    // tablist/nav 缺失时的自限速重试:X 初始化会卸载再挂载它们,
+    // 页面静默后没有新的 DOM 变化,光靠 MutationObserver 恢复不了
+    let ensureRetryScheduled = false;
+    function scheduleEnsureRetry() {
+      if (ensureRetryScheduled) return;
+      ensureRetryScheduled = true;
+      setTimeout(() => {
+        ensureRetryScheduled = false;
+        ensure();
+      }, 300);
+    }
+
     // 幂等:X 换掉 nav 才重建,只是重排就挪回末尾,内容没变则什么都不做
     function ensure() {
-      const tabs = document.querySelector('[role="tablist"]');
+      syncRouteAttr(); // SPA 跳转后立刻刷新门控属性,主页专属规则随之开关
+      if (detectVariant() === "old") {
+        // 旧版不做切换合并:原生标签栏保持原样,顺手清掉可能已建出的按钮
+        const stray = document.querySelector(".mt-feed-switch");
+        if (stray) stray.remove();
+        return;
+      }
+      if (!isHomeRoute()) {
+        const hidden = document.querySelector(".mt-feed-switch");
+        if (hidden && hidden.dataset.ready !== "0") hidden.dataset.ready = "0";
+        return; // 非主页:按钮藏起,原标签栏(搜索筛选等)保持原生显示
+      }
+      const tabs = homeTablist();
       let item = document.querySelector(".mt-feed-switch");
       if (!tabs) {
         if (item) item.dataset.ready = "0"; // 没有切换栏时先藏,但保留占位不塌
+        scheduleEnsureRetry(); // 挂载回来立刻补画,避免页面静默后卡在隐藏态
         return;
       }
       if (!nav || !nav.isConnected) nav = feedNav();
-      if (!nav) return;
+      if (!nav) {
+        scheduleEnsureRetry();
+        return;
+      }
       if (!item || !item.isConnected) item = nav.querySelector(".mt-feed-switch");
       if (!item) {
         item = build(nav);
@@ -548,7 +930,7 @@
 
     ensure();
 
-    // rAF 合帧:比原来 300ms 去抖少一段肉眼可见的空档,又不会把回调堆起来
+    // rAF 合帧:比原来 300ms 去抖少一段肉眼可见的空刚,又不会把回调堆起来
     let scheduled = false;
     new MutationObserver(() => {
       if (scheduled) return;
@@ -560,7 +942,7 @@
     }).observe(document.body, { childList: true, subtree: true });
   }
 
-  /* ---- 5. 去广告:新版广告只靠"广告"角标识别,需要 JS 判断 ---- */
+  /* ---- 6.【两版共用】去广告:新版靠角标、旧版靠页脚文案,同一套判断 ---- */
 
   function initAds() {
     const AD_EXACT = /^(广告|Ad|Promoted|推广|赞助内容|Sponsored)$/;
@@ -615,11 +997,46 @@
     }).observe(document.body, { childList: true, subtree: true });
   }
 
-  /* ---- 6. 启动:等 body 就绪后再跑依赖 DOM 的部分 ---- */
+  /* ---- 7.【旧版兼容】加载期兜底:拦截侧栏异步插入的推广/订阅卡片(源自 v1.3.1) ---- */
+
+  function initPromoPruner() {
+    const looksLikePromo = (el) => {
+      if (!(el instanceof HTMLElement)) return false;
+      const hasPromo = el.querySelector(
+        'a[href*="premium"], a[href*="grok"], a[href*="monetization"], a[href*="verified-orgs"]'
+      );
+      const isNavPiece =
+        el.querySelector('nav[role="navigation"], [data-testid^="AppTabBar_"]') ||
+        el.querySelector('[role="navigation"]') ||
+        el.closest('nav[aria-label="主要"]');
+      return !!hasPromo && !isNavPiece;
+    };
+    const attach = () => {
+      const header = document.querySelector('header[role="banner"]');
+      if (!header) return false;
+      new MutationObserver((mutations) => {
+        for (const m of mutations) {
+          for (const node of m.addedNodes) {
+            if (looksLikePromo(node)) node.style.display = "none";
+          }
+        }
+      }).observe(header, { childList: true, subtree: true });
+      return true;
+    };
+    if (!attach()) {
+      document.addEventListener("DOMContentLoaded", attach, { once: true });
+    }
+  }
+
+  /* ---- 8. 启动:等 body 就绪后再跑依赖 DOM 的部分 ---- */
 
   whenBody(() => {
-    safe("rail", initRail);
-    if (CFG.feedSwitch) safe("feedSwitch", initFeedSwitch);
-    if (CFG.hideAds) safe("ads", initAds);
+    variant = detectVariant();
+    if (variant !== "old") safe("rail", initRail); // 新版专属(initRail 内查不到 grid 时自行空转)
+    // 时间线切换合并仅新版启用;旧版保持原生标签栏原样
+    if (CFG.feedSwitch && variant !== "old") safe("feedSwitch", initFeedSwitch);
+    if (CFG.hideAds) safe("ads", initAds); // 两版共用
+    // 【旧版兼容】待删除的启动分支:推广卡片拦截仅旧版需要
+    if (variant !== "new") safe("promoPruner", initPromoPruner);
   });
 })();
